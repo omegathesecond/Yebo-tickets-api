@@ -270,3 +270,34 @@ it('sweeper never polls or expires an unknown gateway dispatch reference', async
   expect(tickets.filter(t => t.status === 'reserved')).toHaveLength(2);
   expect(await recoverPurchaseAttempt(key, 'buyer')).toMatchObject({pending: true, unknown: true});
 });
+
+it('does not describe a cancelled order as a failed payment', async () => {
+  gateway.mockResolvedValueOnce({id: 'charge', status: 'PENDING'});
+  await buy();
+  tickets.filter(t => t.userId === 'buyer').forEach(t => { t.status = 'cancelled'; });
+  const result = await recoverPurchaseAttempt(key, 'buyer');
+  expect(result).toMatchObject({pending: true, unknown: true, tickets: []});
+  expect(result).not.toHaveProperty('failed', true);
+});
+
+it('does not infer payment failure when an owned ticket is missing', async () => {
+  gateway.mockResolvedValueOnce({id: 'charge', status: 'PENDING'});
+  await buy();
+  tickets.find(t => t.userId === 'buyer').userId = null;
+  await expect(recoverPurchaseAttempt(key, 'buyer')).rejects.toMatchObject({statusCode: 409});
+});
+
+it('keeps a refunded gateway outcome uncertain and never releases seats as a failed payment', async () => {
+  gateway.mockResolvedValueOnce({id: 'charge', status: 'REFUNDED'});
+  expect(await buy()).toMatchObject({pending: true, unknown: true});
+  expect(tickets.filter(t => t.userId === 'buyer')).toHaveLength(2);
+  (getCharge as jest.Mock).mockResolvedValueOnce({id: 'charge', status: 'REFUNDED'});
+  expect(await recoverPurchaseAttempt(key, 'buyer')).toMatchObject({pending: true, unknown: true});
+});
+
+it('treats a mixture of issued and reserved tickets as requiring reconciliation', async () => {
+  gateway.mockResolvedValueOnce({id: 'charge', status: 'PENDING'});
+  await buy();
+  tickets.find(t => t.userId === 'buyer').status = 'sold';
+  expect(await recoverPurchaseAttempt(key, 'buyer')).toMatchObject({pending: true, unknown: true, tickets: []});
+});
