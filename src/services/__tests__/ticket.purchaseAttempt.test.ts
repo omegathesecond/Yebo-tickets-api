@@ -284,7 +284,7 @@ it('does not infer payment failure when an owned ticket is missing', async () =>
   gateway.mockResolvedValueOnce({id: 'charge', status: 'PENDING'});
   await buy();
   tickets.find(t => t.userId === 'buyer').userId = null;
-  await expect(recoverPurchaseAttempt(key, 'buyer')).rejects.toMatchObject({statusCode: 409});
+  expect(await recoverPurchaseAttempt(key, 'buyer')).toMatchObject({pending: true, unknown: true, unresolvedCount: 2});
 });
 
 it('keeps a refunded gateway outcome uncertain and never releases seats as a failed payment', async () => {
@@ -299,5 +299,6 @@ it('treats a mixture of issued and reserved tickets as requiring reconciliation'
   gateway.mockResolvedValueOnce({id: 'charge', status: 'PENDING'});
   await buy();
   tickets.find(t => t.userId === 'buyer').status = 'sold';
-  expect(await recoverPurchaseAttempt(key, 'buyer')).toMatchObject({pending: true, unknown: true, tickets: []});
+  const result = await recoverPurchaseAttempt(key, 'buyer');
+  expect(result).toMatchObject({pending: true, unknown: true, unresolvedCount: 1, issuedTickets: [{id: 'seat-0'}], tickets: [{id: 'seat-1'}]});
 });

@@ -1503,6 +1503,17 @@ export const recoverPurchaseAttempt = async (key: string, userId: string) => {
     } });
   });
   if (attempt.failure) {
+    const issued = await prisma.ticket.findMany({ where: { id: { in: attempt.ticketIds }, userId, status: 'sold' }, include: PURCHASE_INCLUDE });
+    if (issued.length) {
+      const issuedTickets = await Promise.all(issued.map(async ticket => ({
+        ...await withQrFields(ticket), status: mapTicketStatus(ticket.status),
+        ticketType: ticket.ticketType ? { ...ticket.ticketType, type: mapTicketType(ticket.ticketType.type) } : null,
+      })));
+      if (issued.length === attempt.ticketIds.length) return finishIssuedOrder(issued);
+      return { pending: true as const, unknown: true as const, tickets: [], issuedTickets,
+        unresolvedCount: attempt.ticketIds.length - issued.length,
+        message: 'This order requires reconciliation. Contact support before paying again.' };
+    }
     // A crash may occur after recording FAILED but before returning inventory.
     // Match the immutable reference too: the same buyer may now hold these
     // physical seats under a deliberate later attempt.
@@ -1515,10 +1526,17 @@ export const recoverPurchaseAttempt = async (key: string, userId: string) => {
     return { pending: false as const, failed: true as const, message: attempt.failure, tickets: [] };
   }
   let tickets = await prisma.ticket.findMany({ where: { id: { in: attempt.ticketIds }, userId }, include: PURCHASE_INCLUDE });
-  if (tickets.length !== attempt.ticketIds.length) throw new ApiError('Purchase requires reconciliation. Do not pay again.', 409);
-  if (!tickets.length || (!tickets.every(t => t.status === 'sold') && !tickets.every(t => t.status === 'reserved'))) {
-    return { pending: true as const, unknown: true as const, message: 'This order requires reconciliation. It may have been cancelled or refunded. Contact support before paying again.', tickets: [] };
-  }
+  const reconciliation = async () => {
+    const issued = tickets.filter(t => t.status === 'sold');
+    const issuedTickets = await Promise.all(issued.map(async ticket => ({
+      ...await withQrFields(ticket), status: mapTicketStatus(ticket.status),
+      ticketType: ticket.ticketType ? { ...ticket.ticketType, type: mapTicketType(ticket.ticketType.type) } : null,
+    })));
+    return { pending: true as const, unknown: true as const, message: 'This order requires reconciliation. It may have been cancelled or refunded. Contact support before paying again.',
+      tickets: buildPendingOrderResult(tickets.filter(t => t.status === 'reserved'), attempt.chargeId || attempt.attemptRef).tickets,
+      issuedTickets, unresolvedCount: attempt.ticketIds.length - issued.length };
+  };
+  if (tickets.length !== attempt.ticketIds.length || !tickets.length || (!tickets.every(t => t.status === 'sold') && !tickets.every(t => t.status === 'reserved'))) return reconciliation();
   if (tickets.every(t => t.status === 'sold')) return finishIssuedOrder(tickets);
   const chargeId = attempt.chargeId || tickets.find(t => t.paymentRef && !t.paymentRef.startsWith('attempt:'))?.paymentRef;
   if (chargeId) {
@@ -1538,9 +1556,9 @@ export const recoverPurchaseAttempt = async (key: string, userId: string) => {
       if (outcome.result === 'released') return recoverPurchaseAttempt(key, userId);
     }
     tickets = await prisma.ticket.findMany({ where: { id: { in: attempt.ticketIds }, userId }, include: PURCHASE_INCLUDE });
-    if (tickets.length !== attempt.ticketIds.length) throw new ApiError('Purchase requires reconciliation. Do not pay again.', 409);
+    if (tickets.length !== attempt.ticketIds.length) return reconciliation();
     if (tickets.length && tickets.every(t => t.status === 'sold')) return finishIssuedOrder(tickets);
-    if (!tickets.length || tickets.some(t => t.status !== 'reserved')) return { pending: true as const, unknown: true as const, message: 'This order requires reconciliation. Contact support before paying again.', tickets: [] };
+    if (!tickets.length || tickets.some(t => t.status !== 'reserved')) return reconciliation();
   }
   return { ...buildPendingOrderResult(tickets, chargeId || attempt.attemptRef),
     unknown: !chargeId, message: chargeId ? 'Payment pending. Do not pay again.' : 'Payment outcome unconfirmed. Your seats remain held. Do not pay again.' };
